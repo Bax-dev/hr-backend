@@ -1,5 +1,3 @@
-from decimal import Decimal, InvalidOperation
-
 from hr_app_backend.utils.errors import ValidationError
 
 
@@ -14,22 +12,9 @@ def _value(payload, *keys, default=''):
     return default
 
 
-def _parse_decimal(value, *, field_name):
-    if value in ('', None):
-        return None
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError) as exc:
-        raise ValidationError(f'{field_name} must be a valid amount.') from exc
-    if amount <= 0:
-        raise ValidationError(f'{field_name} must be greater than zero.')
-    return amount.quantize(Decimal('0.01'))
-
-
 def initialize_subscription_payload(payload):
     provider = str(_value(payload, 'provider')).strip().lower()
     plan = str(_value(payload, 'plan')).strip().lower()
-    currency = str(_value(payload, 'currency', default='NGN')).strip().upper() or 'NGN'
 
     if provider not in ALLOWED_PROVIDERS:
         raise ValidationError('Provider must be paystack.')
@@ -39,13 +24,8 @@ def initialize_subscription_payload(payload):
     return {
         'provider': provider,
         'plan': plan,
-        'currency': currency,
         'email': _value(payload, 'email'),
-        'customer_name': _value(payload, 'customer_name', 'customerName'),
         'callback_url': _value(payload, 'callback_url', 'callbackUrl', 'redirect_url', 'redirectUrl'),
-        'start_date': _value(payload, 'start_date', 'startDate'),
-        'end_date': _value(payload, 'end_date', 'endDate'),
-        'amount': _parse_decimal(_value(payload, 'amount', 'custom_amount', 'customAmount'), field_name='Amount'),
         'billing_cycle': str(_value(payload, 'billing_cycle', 'billingCycle', default='monthly')).strip().lower() or 'monthly',
     }
 

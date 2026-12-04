@@ -20,7 +20,7 @@ from ..services import (
     revoke_folder_share,
     update_folder,
 )
-from .helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 
 
 @csrf_exempt

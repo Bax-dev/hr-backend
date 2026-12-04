@@ -64,3 +64,14 @@ class PaidSignupCheckoutTests(TestCase):
         self.assertIn('token', session)
         user = User.objects.get(email='owner@paid.test')
         self.assertTrue(user.check_password(PASSWORD))
+
+    def test_browser_after_webhook_gets_a_confirmed_payment_without_a_session(self):
+        reference, _ = self._initialize()
+        self.paystack.verify_transaction.return_value = {
+            'status': True,
+            'data': {'status': 'success', 'amount': 1500000, 'currency': 'NGN', 'id': 1},
+        }
+        signup_checkout.complete_paid_signup(reference)  # what the webhook runs
+        subscription, session, _ = signup_checkout.verify_paid_signup_checkout(reference)
+        self.assertEqual(subscription.reference, reference)
+        self.assertIsNone(session)  # the customer signs in; the reference never hands out a second session

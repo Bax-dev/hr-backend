@@ -165,6 +165,20 @@ class PlatformRecord(TimeStampedModel):
     MODULE_ADMIN_CONTROLS = 'admin-controls'
     MODULE_DASHBOARDS = 'dashboards'
     MODULE_INVENTORY = 'inventory'
+    # HCM modules and their helper collections, all served by module_collection_view.
+    HCM_MODULES = [
+        ('compensation', 'Compensation'),
+        ('compensation-budgets', 'Compensation Budgets'),
+        ('benefits', 'Benefits'),
+        ('learning', 'Learning'),
+        ('succession', 'Succession Planning'),
+        ('headcount-planning', 'Headcount & Positions'),
+        ('surveys', 'Employee Surveys'),
+        ('survey-responses', 'Survey Responses'),
+        ('talent-marketplace', 'Skills & Talent Marketplace'),
+        ('time-tracking', 'Time Tracking'),
+        ('saved-reports', 'Saved Reports'),
+    ]
     MODULES = [
         (MODULE_APPROVALS, 'Approvals'),
         (MODULE_COMMUNICATIONS, 'Communications'),
@@ -176,6 +190,7 @@ class PlatformRecord(TimeStampedModel):
         (MODULE_ADMIN_CONTROLS, 'Admin Controls'),
         (MODULE_DASHBOARDS, 'Dashboards'),
         (MODULE_INVENTORY, 'Inventory'),
+        *HCM_MODULES,
     ]
 
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name='platform_records')

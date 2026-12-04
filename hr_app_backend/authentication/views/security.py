@@ -4,29 +4,22 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from hr_app_backend.utils.errors import AppError, AuthenticationError, NotFoundError, ValidationError
+from hr_app_backend.utils.errors import AppError, NotFoundError, ValidationError
 from hr_app_backend.utils.throttles import throttle, throttle_view
 
 from ..models import UserSession
 from ..services import (
     active_sessions,
     current_session_id,
-    get_user_by_token,
     login_history,
     revoke_all_sessions,
     revoke_session,
     serialize_session,
 )
 from ..services import mfa
-from .helpers import error_response, load_json, session_json_response, token_from_request
+from .helpers import error_response, load_json, require_user, session_json_response
 from .session import record_sign_in
 
-
-def _require_user(request):
-    user = get_user_by_token(token_from_request(request))
-    if user is None:
-        raise AuthenticationError('Authentication credentials were not provided or are invalid.')
-    return user
 
 
 def _value(payload, *keys):
@@ -44,7 +37,7 @@ def _value(payload, *keys):
 @require_GET
 def sessions_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         current_id = current_session_id(user)
         sessions = active_sessions(user).order_by('-last_active_at')
         return JsonResponse(
@@ -58,7 +51,7 @@ def sessions_view(request):
 @require_http_methods(['DELETE'])
 def session_detail_view(request, session_id):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         if not revoke_session(user, session_id):
             raise NotFoundError('Session not found.')
         return JsonResponse({'success': True, 'message': 'Session signed out.'})
@@ -70,7 +63,7 @@ def session_detail_view(request, session_id):
 @require_POST
 def revoke_other_sessions_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         revoked = revoke_all_sessions(user, UserSession.REVOKED_OTHERS, except_session_id=current_session_id(user))
         return JsonResponse({'success': True, 'data': {'sessions_revoked': revoked}})
     except AppError as exc:
@@ -81,7 +74,7 @@ def revoke_other_sessions_view(request):
 @require_GET
 def login_history_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         return JsonResponse({'success': True, 'data': {'events': login_history(user)}})
     except AppError as exc:
         return error_response(exc)
@@ -94,7 +87,7 @@ def login_history_view(request):
 @require_GET
 def mfa_status_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         return JsonResponse({'success': True, 'data': mfa.status_for(user)})
     except AppError as exc:
         return error_response(exc)
@@ -105,7 +98,7 @@ def mfa_status_view(request):
 @throttle_view('auth:mfa:manage', '10/min')
 def mfa_setup_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         payload = load_json(request)
         return JsonResponse({'success': True, 'data': mfa.begin_setup(user, payload.get('password'))})
     except AppError as exc:
@@ -117,7 +110,7 @@ def mfa_setup_view(request):
 @throttle_view('auth:mfa:manage', '10/min')
 def mfa_enable_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         code = _value(load_json(request), 'code')
         if not code:
             raise ValidationError('Enter the code from your authenticator app.')
@@ -131,7 +124,7 @@ def mfa_enable_view(request):
 @throttle_view('auth:mfa:manage', '10/min')
 def mfa_disable_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         payload = load_json(request)
         code = _value(payload, 'code', 'recovery_code', 'recoveryCode')
         if not code:
@@ -146,7 +139,7 @@ def mfa_disable_view(request):
 @throttle_view('auth:mfa:manage', '10/min')
 def mfa_recovery_codes_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         payload = load_json(request)
         code = _value(payload, 'code', 'recovery_code', 'recoveryCode')
         if not code:

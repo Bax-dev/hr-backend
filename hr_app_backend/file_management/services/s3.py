@@ -93,10 +93,11 @@ def safe_folder_key(value):
     return '/'.join(parts)
 
 
-def generate_upload_url(client, bucket, key, content_type, *, expires_in=900):
+def generate_upload_url(client, bucket, key, content_type, *, content_length, expires_in=900):
+    # ContentLength is signed into the URL, so S3 refuses a body bigger than the size we validated.
     return client.generate_presigned_url(
         'put_object',
-        Params={'Bucket': bucket, 'Key': key, 'ContentType': content_type},
+        Params={'Bucket': bucket, 'Key': key, 'ContentType': content_type, 'ContentLength': content_length},
         ExpiresIn=expires_in,
     )
 

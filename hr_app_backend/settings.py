@@ -160,9 +160,6 @@ if EMAIL_DELIVERY == 'console' and not DEBUG:
 PAYSTACK_SECRET_KEY = get_env('PAYSTACK_SECRET_KEY', '')
 PAYSTACK_PUBLIC_KEY = get_env('PAYSTACK_PUBLIC_KEY', '')
 PAYSTACK_BASE_URL = get_env('PAYSTACK_BASE_URL', 'https://api.paystack.co')
-FLUTTERWAVE_SECRET_KEY = get_env('FLUTTERWAVE_SECRET_KEY', '')
-FLUTTERWAVE_PUBLIC_KEY = get_env('FLUTTERWAVE_PUBLIC_KEY', '')
-FLUTTERWAVE_BASE_URL = get_env('FLUTTERWAVE_BASE_URL', 'https://api.flutterwave.com/v3')
 
 # Amazon Bedrock. Credentials are intentionally not configured here: boto3
 # uses the workload's IAM role (or the developer's standard AWS profile).

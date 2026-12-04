@@ -52,8 +52,10 @@ def _email_html(campaign, employee):
     return f'<p>Hello {name},</p><p>{body}</p>'
 
 
+@transaction.atomic
 def _refresh_campaign(campaign_id):
-    campaign = BulkNotification.objects.get(pk=campaign_id)
+    # Locked so two workers finishing the same campaign can't write their counts out of order.
+    campaign = BulkNotification.objects.select_for_update().get(pk=campaign_id)
     jobs = campaign.email_jobs
     campaign.sent_count = jobs.filter(status=NotificationEmailJob.STATUS_SENT).count()
     campaign.failed_count = jobs.filter(status=NotificationEmailJob.STATUS_FAILED).count()
@@ -75,16 +77,19 @@ def process_email_queue(*, batch_size=100, max_attempts=3):
     NotificationEmailJob.objects.filter(
         status=NotificationEmailJob.STATUS_PROCESSING,
         updated_at__lte=now - timedelta(minutes=15),
-    ).update(status=NotificationEmailJob.STATUS_PENDING, available_at=now)
+    ).update(status=NotificationEmailJob.STATUS_PENDING, available_at=now, updated_at=now)
     with transaction.atomic():
         jobs = list(
-            NotificationEmailJob.objects.select_for_update(skip_locked=True)
+            NotificationEmailJob.objects.select_for_update(skip_locked=True, of=('self',))
             .select_related('campaign', 'employee')
             .filter(status=NotificationEmailJob.STATUS_PENDING, available_at__lte=now)
             .order_by('created_at')[:batch_size]
         )
         job_ids = [job.id for job in jobs]
-        NotificationEmailJob.objects.filter(id__in=job_ids).update(status=NotificationEmailJob.STATUS_PROCESSING)
+        # .update() skips auto_now, so set updated_at by hand: the 15-minute reclaim above relies on it.
+        NotificationEmailJob.objects.filter(id__in=job_ids).update(
+            status=NotificationEmailJob.STATUS_PROCESSING, updated_at=now
+        )
 
     affected_campaigns = set()
     email_service = get_email_service() if jobs else None
@@ -102,6 +107,7 @@ def process_email_queue(*, batch_size=100, max_attempts=3):
                 attempts=F('attempts') + 1,
                 sent_at=timezone.now(),
                 last_error='',
+                updated_at=timezone.now(),
             )
         except Exception as exc:  # keep the worker alive and retry isolated recipients
             attempts = job.attempts + 1
@@ -111,6 +117,7 @@ def process_email_queue(*, batch_size=100, max_attempts=3):
                 attempts=attempts,
                 available_at=timezone.now() + timedelta(minutes=2 ** attempts),
                 last_error=str(exc)[:2000],
+                updated_at=timezone.now(),
             )
             logger.exception('Notification email job failed. job=%s attempt=%s', job.id, attempts)
 

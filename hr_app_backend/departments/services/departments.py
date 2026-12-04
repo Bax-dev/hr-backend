@@ -94,6 +94,10 @@ def update_department(user, department_pk, data):
         ).exclude(pk=department.pk)
         if duplicate.exists():
             raise ConflictError('A department with this name already exists.')
+        # Staff linked only by the name string must follow the rename.
+        Employee.objects.filter(organization=department.organization, department__iexact=department.name).update(
+            department=name
+        )
         department.name = name
 
     if 'manager' in data:
@@ -108,4 +112,9 @@ def update_department(user, department_pk, data):
 
 def delete_department(user, department_pk):
     department = get_department(user, department_pk)
+    has_staff = Employee.objects.filter(organization=department.organization).filter(
+        Q(department_record=department) | Q(department__iexact=department.name)
+    ).exclude(status=Employee.STATUS_TERMINATED).exists()
+    if has_staff:
+        raise ConflictError("Move or remove this department's staff first.")
     department.delete()

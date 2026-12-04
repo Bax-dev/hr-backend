@@ -81,7 +81,9 @@ def register_company(data, *, password_hash=None):
         phone=phone,
         organization=organization,
     )
-    send_signup_otp(user)
+    # After commit, and failures only logged (robust=True): an email outage must not roll
+    # back an account the customer may already have paid for.
+    transaction.on_commit(lambda: send_signup_otp(user), robust=True)
     return user
 
 

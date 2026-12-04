@@ -5,7 +5,7 @@ from django.views.decorators.http import require_POST
 
 from hr_app_backend.authentication.serializers import parse_json_body
 from hr_app_backend.authentication.views.helpers import error_response
-from hr_app_backend.employees.views.helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 from hr_app_backend.utils.errors import AppError, ValidationError
 from hr_app_backend.utils.throttles import throttle
 from hr_app_backend.workspace_settings.services import is_copilot_enabled

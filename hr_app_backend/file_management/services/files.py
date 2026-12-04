@@ -75,7 +75,7 @@ def presign_upload(user, data):
     key = s3_service.object_key(organization, folder, filename, source)
 
     try:
-        url = s3_service.generate_upload_url(client, bucket, key, content_type)
+        url = s3_service.generate_upload_url(client, bucket, key, content_type, content_length=size)
     except (BotoCoreError, ClientError) as exc:
         raise AppError('Could not create the S3 upload URL.', status_code=502) from exc
 

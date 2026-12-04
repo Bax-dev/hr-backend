@@ -1,4 +1,3 @@
-import json
 from datetime import timedelta
 
 from django.test import RequestFactory, SimpleTestCase
@@ -7,7 +6,6 @@ from django.utils import timezone
 from hr_app_backend.authentication.models import LoginEvent, UserSession
 from hr_app_backend.authentication.services import sessions
 from hr_app_backend.middleware import RequestIDMiddleware
-from hr_app_backend.third_parties import get_redis_client
 
 from .base import FIREFOX_WIN, PASSWORD, AuthTestCase
 
@@ -95,22 +93,6 @@ class SessionTests(AuthTestCase):
             token=mine,
         )
         self.assertEqual(response.status_code, 400)
-
-    def test_legacy_redis_token_is_adopted_once(self):
-        token = 'legacy-token-for-tests-0001'
-        key = f'{sessions.LEGACY_SESSION_NAMESPACE}:{token}'
-        client = get_redis_client()
-        client.setex(key, 3600, json.dumps({'user_id': str(self.user.pk)}))
-        self.addCleanup(client.delete, key)
-
-        self.assertEqual(self.get('me/', token).status_code, 200)
-        self.assertIsNone(client.get(key))
-        session = UserSession.objects.get(token_hash=sessions.hash_token(token))
-        self.assertLess(session.expires_at, timezone.now() + timedelta(hours=2))
-        # Still valid afterwards, now from the database, and revocable like any other.
-        self.assertEqual(self.get('me/', token).status_code, 200)
-        self.post('logout/', token=token)
-        self.assertEqual(self.get('me/', token).status_code, 401)
 
 
 class LockoutTests(AuthTestCase):

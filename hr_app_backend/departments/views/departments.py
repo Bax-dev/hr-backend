@@ -17,7 +17,7 @@ from ..services import (
     list_departments,
     update_department,
 )
-from .helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 
 
 @csrf_exempt

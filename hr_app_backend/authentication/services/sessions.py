@@ -4,40 +4,22 @@ Each sign-in creates a ``UserSession`` row. The client holds an opaque random to
 its sha256 is stored, so a database leak does not leak usable tokens. Revoking a row
 (logout, "sign out other devices", password change/reset, MFA disabled) ends that token on
 its next request.
-
-Tokens issued before sessions moved to the database live in Redis under
-``auth:session:<raw token>``. They keep working: the first request that presents one
-converts it into a ``UserSession`` row and deletes the Redis key, so nobody is signed out
-by the deploy.
 """
 
 import hashlib
-import json
-import logging
 import secrets
 from datetime import timedelta
 
-from django.contrib.auth import get_user_model
 from django.utils import timezone
 
-from hr_app_backend.third_parties import get_redis_client
-
-from ..models import UserSession
+from ..models import Organization, UserSession
 from ..serializers import serialize_user
 from .devices import client_info
 
-logger = logging.getLogger(__name__)
-User = get_user_model()
 
 SESSION_EXPIRY_SECONDS = 7 * 24 * 60 * 60
 SESSION_LIFETIME = timedelta(seconds=SESSION_EXPIRY_SECONDS)
 TOUCH_EVERY = timedelta(minutes=1)
-LEGACY_SESSION_NAMESPACE = 'auth:session'
-
-
-def _legacy_user_index_key(user_id):
-    # Per-user set of legacy Redis tokens (written by the pre-database session store).
-    return f'{LEGACY_SESSION_NAMESPACE}:user:{user_id}'
 
 
 def hash_token(token):
@@ -59,49 +41,23 @@ def _session_queryset():
     return UserSession.objects.select_related('user__profile__organization')
 
 
-def _adopt_legacy_token(token):
-    """Turn a pre-migration Redis session into a database session (once)."""
-    key = f'{LEGACY_SESSION_NAMESPACE}:{token}'
-    try:
-        client = get_redis_client()
-        payload = client.get(key)
-        if not payload:
-            return None
-        ttl = client.ttl(key)
-        user_id = json.loads(payload)['user_id']
-    except Exception:  # Redis down or malformed payload: treat as signed out
-        logger.warning('legacy session lookup failed', exc_info=True)
-        return None
-    user = User.objects.filter(pk=user_id).first()
-    if user is None:
-        return None
-    remaining = timedelta(seconds=ttl) if ttl and ttl > 0 else SESSION_LIFETIME
-    session, _ = UserSession.objects.get_or_create(
-        token_hash=hash_token(token),
-        defaults={'user': user, 'expires_at': timezone.now() + remaining, 'device': 'Unknown device'},
-    )
-    try:
-        client.delete(key)
-        client.srem(_legacy_user_index_key(user_id), token)
-    except Exception:
-        pass
-    return _session_queryset().get(pk=session.pk)
-
-
 def get_session_by_token(token):
     """The live session for ``token``, or None. Refreshes ``last_active_at`` at most once a minute."""
     if not token:
         return None
     session = _session_queryset().filter(token_hash=hash_token(token)).first()
     if session is None:
-        session = _adopt_legacy_token(token)
-        if session is None:
-            return None
+        return None
     now = timezone.now()
     if session.revoked_at is not None or session.expires_at <= now:
         return None
     if not session.user.is_active:
         revoke_all_sessions(session.user, UserSession.REVOKED_DISABLED)
+        return None
+    profile = getattr(session.user, 'profile', None)
+    organization = getattr(profile, 'organization', None) if profile else None
+    if organization is not None and organization.status == Organization.STATUS_SUSPENDED:
+        # Suspension is checked here too, not only at sign-in, so it takes effect at once.
         return None
     if now - session.last_active_at >= TOUCH_EVERY:
         # Conditional update so concurrent requests write at most once per minute.
@@ -131,10 +87,6 @@ def destroy_session(token):
     UserSession.objects.filter(token_hash=hash_token(token), revoked_at__isnull=True).update(
         revoked_at=timezone.now(), revoked_reason=UserSession.REVOKED_LOGOUT
     )
-    try:
-        get_redis_client().delete(f'{LEGACY_SESSION_NAMESPACE}:{token}')
-    except Exception:
-        pass
 
 
 def active_sessions(user):
@@ -149,20 +101,10 @@ def revoke_all_sessions(user, reason, *, except_session_id=None):
 
 
 def destroy_all_sessions_for_user(user_id, reason=UserSession.REVOKED_DISABLED):
-    """Revoke every session for a user (account deleted/deactivated), including legacy Redis tokens."""
-    count = UserSession.objects.filter(user_id=user_id, revoked_at__isnull=True).update(
+    """Revoke every session for a user (account deleted/deactivated)."""
+    return UserSession.objects.filter(user_id=user_id, revoked_at__isnull=True).update(
         revoked_at=timezone.now(), revoked_reason=reason
     )
-    try:
-        client = get_redis_client()
-        index_key = _legacy_user_index_key(user_id)
-        tokens = client.smembers(index_key)
-        if tokens:
-            client.delete(*(f'{LEGACY_SESSION_NAMESPACE}:{token}' for token in tokens))
-        client.delete(index_key)
-    except Exception:
-        logger.warning('legacy session cleanup failed for user %s', user_id, exc_info=True)
-    return count
 
 
 def revoke_session(user, session_id, reason=UserSession.REVOKED_BY_USER):

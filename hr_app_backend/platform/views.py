@@ -1,10 +1,10 @@
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
-import json
 
 from django.db import transaction
 from django.db.models import Q, Sum
+from django.db.models.expressions import RawSQL
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -16,8 +16,9 @@ from hr_app_backend.authentication.views.helpers import error_response
 from hr_app_backend.attendance.models import AttendanceRecord
 from hr_app_backend.employees.models import Employee
 from hr_app_backend.employees.services import get_my_employee
-from hr_app_backend.employees.views.helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 from hr_app_backend.leave.models import LeaveRequest
+from hr_app_backend.utils import today_local
 from hr_app_backend.utils.errors import AppError, NotFoundError, PermissionDeniedError, ValidationError
 from hr_app_backend.utils.idempotency import idempotent
 from hr_app_backend.utils.pagination import paginated_data
@@ -38,6 +39,7 @@ PLATFORM_MODULE_CONFIG = {
     'admin-controls': {'list_key': 'controls', 'item_key': 'control'},
     'dashboards': {'list_key': 'dashboards', 'item_key': 'dashboard'},
     'inventory': {'list_key': 'inventory', 'item_key': 'item'},
+    **{slug: {'list_key': 'records', 'item_key': 'record'} for slug, _label in PlatformRecord.HCM_MODULES},
 }
 
 INVENTORY_REMOVED_FIELDS = {'assetType', 'assettype', 'images'}
@@ -146,7 +148,7 @@ def announcements_view(request):
 def _month_value(raw):
     value = (raw or '').strip()
     if not value:
-        return timezone.now().date().strftime('%Y-%m')
+        return today_local().strftime('%Y-%m')
     try:
         datetime.strptime(value, '%Y-%m')
     except ValueError as exc:
@@ -349,7 +351,6 @@ def _dashboard_overview_payload(user, organization):
         and today <= _next_occurrence(employee.date_of_birth, today) <= today + timedelta(days=6)
     )
 
-    active_ids = {employee.id for employee in active_employees}
     month_start_at = datetime.combine(month_start, time.min, tzinfo=timezone.get_current_timezone())
     previous_month_total = _in_organization(Employee.objects.all(), organization).filter(
         created_at__lt=month_start_at,
@@ -795,19 +796,16 @@ def _payroll_summary(month, records):
 
 
 def _build_payroll_record(organization, employee, month):
-    base_salary = employee.salary or Decimal('0')
-    bonuses = Decimal('3500') if employee.department.strip().lower() == 'engineering' else Decimal('1500')
-    deductions = (base_salary * Decimal('0.04')).quantize(Decimal('0.01'))
-    net_pay = base_salary + bonuses - deductions
+    # shortcut: no bonus/deduction rules exist yet, so pay is the salary on file; add them when HR can configure them.
     return PayrollRecord.objects.create(
         organization=organization,
         employee=employee,
         department=employee.department,
         month=month,
-        base_salary=base_salary,
-        bonuses=bonuses,
-        deductions=deductions,
-        net_pay=net_pay,
+        base_salary=employee.salary,
+        bonuses=Decimal('0'),
+        deductions=Decimal('0'),
+        net_pay=employee.salary,
         status=PayrollRecord.STATUS_PROCESSING,
     )
 
@@ -869,11 +867,13 @@ def payroll_run_view(request):
         # first, then sees its records and creates nothing.
         with transaction.atomic():
             Organization.objects.select_for_update().filter(pk=organization.pk).first()
+            # Employees without a salary on file get no payslip rather than a made-up one.
             employees = list(
-                Employee.objects.filter(organization=organization).exclude(status=Employee.STATUS_TERMINATED)
+                Employee.objects.filter(organization=organization, salary__isnull=False)
+                .exclude(status=Employee.STATUS_TERMINATED)
             )
             if not employees:
-                raise ValidationError('No employees are available for payroll.')
+                raise ValidationError('No employees with a salary on file are available for payroll.')
 
             existing_ids = set(
                 PayrollRecord.objects.filter(organization=organization, month=month).values_list('employee_id', flat=True)
@@ -920,21 +920,19 @@ def _module_record(module, organization, record_pk):
 def _list_response(request, module, organization):
     config = PLATFORM_MODULE_CONFIG[module]
     queryset = PlatformRecord.objects.filter(module=module, organization=organization)
-    search = (request.GET.get('search') or '').strip().lower()
+    search = (request.GET.get('search') or '').strip()
     if search:
-        records = [record for record in queryset if _platform_record_matches(record, search)]
-        data = paginated_data(request, records, _serialize_platform_record, key=config['list_key'])
-    else:
-        data = paginated_data(request, queryset, _serialize_platform_record, key=config['list_key'])
+        # Match the payload's values (not its keys) in the database instead of loading every record.
+        table = PlatformRecord._meta.db_table
+        values = RawSQL(f"(SELECT string_agg(value, ' ') FROM jsonb_each_text({table}.payload))", [])
+        queryset = queryset.annotate(payload_values=values).filter(
+            Q(payload_values__icontains=search) | Q(id__icontains=search)
+        )
+    data = paginated_data(request, queryset, _serialize_platform_record, key=config['list_key'])
     return JsonResponse({
         'success': True,
         'data': data,
     })
-
-
-def _platform_record_matches(record, search):
-    blob = json.dumps(record.payload or {}, default=str).lower()
-    return search in blob or search in str(record.id).lower()
 
 
 def _create_response(module, organization, payload):
@@ -963,12 +961,20 @@ def _delete_response(module, organization, record_pk):
     return JsonResponse({'success': True, 'message': 'Record deleted successfully.'})
 
 
+def _record_payload(request):
+    payload = parse_json_body(request)
+    if not isinstance(payload, dict):
+        raise ValidationError('Request body must be a JSON object.')
+    payload.pop('id', None)
+    return payload
+
+
 def _collection_view(request, module):
     user, organization = _organization_for(request)
     _require_company_account(user)
     if request.method == 'GET':
         return _list_response(request, module, organization)
-    return _create_response(module, organization, parse_json_body(request))
+    return _create_response(module, organization, _record_payload(request))
 
 
 def _detail_view(request, module, record_pk):
@@ -976,7 +982,9 @@ def _detail_view(request, module, record_pk):
     _require_company_account(user)
     if request.method == 'DELETE':
         return _delete_response(module, organization, record_pk)
-    return _detail_response(module, organization, record_pk, parse_json_body(request))
+    if request.method == 'GET':
+        return _detail_response(module, organization, record_pk)
+    return _detail_response(module, organization, record_pk, _record_payload(request))
 
 
 @require_http_methods(['GET'])
@@ -1096,6 +1104,15 @@ def ai_features_view(request):
 def inventory_view(request):
     try:
         return _collection_view(request, 'inventory')
+    except AppError as exc:
+        return error_response(exc)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def module_collection_view(request, module):
+    try:
+        return _collection_view(request, module)
     except AppError as exc:
         return error_response(exc)
 

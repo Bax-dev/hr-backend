@@ -10,7 +10,7 @@ from hr_app_backend.utils.pagination import paginated_data
 
 from ..models import Employee
 from ..services import list_employees
-from .helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 
 DEFAULT_WINDOW_DAYS = 30
 

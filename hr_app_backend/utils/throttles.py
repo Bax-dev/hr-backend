@@ -36,12 +36,20 @@ def _parse_rate(rate):
 
 
 def client_identifier(request):
-    """Identify the caller by authenticated user, falling back to client IP."""
-    user = getattr(request, 'user', None)
-    user_id = getattr(user, 'pk', None) if user is not None else None
-    if user_id and getattr(user, 'is_authenticated', False):
-        return f'user:{user_id}'
+    """Identify the caller by signed-in user, falling back to client IP.
 
+    The app signs requests with its own session token, so ``request.user`` is always
+    anonymous; look the token up instead. Otherwise a whole office behind one IP
+    shares a single limit.
+    """
+    from hr_app_backend.authentication.services import get_user_by_token  # lazy: utils loads before apps
+    from hr_app_backend.authentication.views.helpers import token_from_request
+
+    if not hasattr(request, '_throttle_user'):
+        request._throttle_user = get_user_by_token(token_from_request(request))
+    user = request._throttle_user
+    if user is not None:
+        return f'user:{user.pk}'
     return f'ip:{client_ip(request)}'
 
 

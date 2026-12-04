@@ -1,5 +1,7 @@
 from django.urls import path
 
+from .models import PlatformRecord
+
 from .views import (
     admin_controls_view,
     ai_features_view,
@@ -16,6 +18,7 @@ from .views import (
     integration_detail_view,
     integrations_view,
     inventory_view,
+    module_collection_view,
     bulk_notification_status_view,
     bulk_notification_view,
     notification_detail_view,
@@ -54,3 +57,9 @@ urlpatterns = [
     path('dashboards/', dashboards_view, name='dashboards'),
     path('dashboards/<uuid:record_pk>/', dashboard_detail_view, name='dashboard-detail'),
 ]
+
+for _slug, _label in PlatformRecord.HCM_MODULES:
+    urlpatterns += [
+        path(f'{_slug}/', module_collection_view, {'module': _slug}, name=f'{_slug}'),
+        path(f'{_slug}/<uuid:record_pk>/', communication_detail_view, {'module': _slug}, name=f'{_slug}-detail'),
+    ]

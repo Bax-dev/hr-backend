@@ -25,7 +25,7 @@ from ..services import (
     search_library,
     update_file,
 )
-from .helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 
 
 @csrf_exempt

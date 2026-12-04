@@ -9,7 +9,7 @@ from hr_app_backend.utils.throttles import throttle_view
 
 from ..serializers import serialize_s3_config
 from ..services import get_s3_settings, test_s3_connection, update_s3_settings
-from .helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 
 
 @csrf_exempt

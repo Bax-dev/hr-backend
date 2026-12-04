@@ -3,9 +3,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from hr_app_backend.authentication.serializers import parse_json_body
-from hr_app_backend.authentication.views.helpers import error_response, token_from_request
-from hr_app_backend.authentication.services import get_user_by_token
-from hr_app_backend.utils.errors import AppError, AuthenticationError
+from hr_app_backend.authentication.views.helpers import error_response, require_user
+from hr_app_backend.utils.errors import AppError
 
 from ..serializers import (
     serialize_attendance_policy,
@@ -20,18 +19,12 @@ from ..services import (
 )
 
 
-def _require_user(request):
-    user = get_user_by_token(token_from_request(request))
-    if user is None:
-        raise AuthenticationError('Authentication credentials were not provided or are invalid.')
-    return user
-
 
 @csrf_exempt
 @require_http_methods(['GET', 'PUT', 'PATCH'])
 def company_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         if request.method == 'GET':
             organization, settings = get_settings(user)
         else:
@@ -47,7 +40,7 @@ def company_view(request):
 @require_http_methods(['GET', 'PUT', 'PATCH'])
 def attendance_policy_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         if request.method == 'GET':
             _, settings = get_settings(user)
         else:
@@ -63,7 +56,7 @@ def attendance_policy_view(request):
 @require_http_methods(['GET', 'PUT', 'PATCH'])
 def security_view(request):
     try:
-        user = _require_user(request)
+        user = require_user(request)
         if request.method == 'GET':
             _, settings = get_settings(user)
         else:

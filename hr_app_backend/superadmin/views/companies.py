@@ -13,7 +13,6 @@ from hr_app_backend.billing.models import Subscription
 from hr_app_backend.services import render_email_template
 from hr_app_backend.third_parties import get_email_service
 from hr_app_backend.utils.errors import AppError, NotFoundError, ValidationError
-from hr_app_backend.utils.pagination import paginate_queryset
 
 from .helpers import require_superuser
 

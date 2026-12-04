@@ -11,7 +11,7 @@ from hr_app_backend.utils.throttles import throttle_view
 
 from ..serializers import leave_payload, serialize_leave
 from ..services import create_leave, delete_leave, get_leave, list_leaves, update_leave
-from .helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 
 
 @csrf_exempt

@@ -6,13 +6,9 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from hr_app_backend.authentication.models import Organization
 from hr_app_backend.billing.models import Subscription
-from hr_app_backend.third_parties import (
-    FlutterwaveError,
-    PaystackError,
-    get_flutterwave_client,
-    get_paystack_client,
-)
+from hr_app_backend.third_parties import PaystackError, get_paystack_client
 from hr_app_backend.utils import ValidationError, generate_uuid4, get_env, get_list, timedelta, today_local
 
 logger = logging.getLogger(__name__)
@@ -29,6 +25,8 @@ PLAN_PRICES = {
 }
 
 TRIAL_DURATION_DAYS = 14
+CURRENCY = 'NGN'  # PLAN_PRICES are in naira; the client never picks the currency.
+PENDING_REUSE_WINDOW = timedelta(hours=24)
 
 
 def _origin(url):
@@ -61,14 +59,10 @@ def validate_callback_url(callback_url):
         raise ValidationError('Callback URL must be an absolute http(s) URL.')
     allowed = allowed_callback_origins()
     if not allowed:
-        # Nothing configured (the current ECS task sets no FRONTEND_* vars).
-        # Fail open in that case so checkout keeps working, but make it loud.
-        logger.warning(
-            'Payment callback origin %s accepted without an allow-list; set PAYMENT_CALLBACK_ALLOWED_ORIGINS.',
-            origin,
-        )
-        if not settings.DEBUG and not origin.startswith('https://'):
-            raise ValidationError('Callback URL must use https.')
+        # Fail closed in production: an open redirect after payment is a phishing tool.
+        if not settings.DEBUG:
+            logger.error('PAYMENT_CALLBACK_ALLOWED_ORIGINS is not set; refusing callback %s.', origin)
+            raise ValidationError('Payments are not configured on the server yet. Please contact support.')
         return callback_url
     if origin not in allowed:
         raise ValidationError('Callback URL is not an allowed destination.')
@@ -97,36 +91,16 @@ def public_provider_response(response):
     }
 
 
-def _parse_date(value, *, field_name):
-    if not value:
-        return None
-    try:
-        return timezone.datetime.fromisoformat(str(value)).date()
-    except ValueError as exc:
-        raise ValidationError(f'{field_name} must be a valid ISO date.') from exc
-
-
-def _resolve_dates(plan, payload, *, billing_cycle):
-    start_date = _parse_date(payload.get('start_date'), field_name='Start date') or today_local()
-    end_date = _parse_date(payload.get('end_date'), field_name='End date')
-
+def _plan_days(plan, billing_cycle):
+    """Length of the plan. Dates are always set by the server, never by the client."""
     if plan == Subscription.PLAN_FREE_TRIAL:
-        resolved_end = end_date or (start_date + timedelta(days=TRIAL_DURATION_DAYS))
-        if resolved_end < start_date:
-            raise ValidationError('End date cannot be earlier than start date.')
-        return start_date, resolved_end
-
+        return TRIAL_DURATION_DAYS
     if plan == Subscription.PLAN_ENTERPRISE:
         raise ValidationError('Enterprise plans require a demo booking, not online checkout.')
-
-    if end_date is None:
-        end_date = start_date + timedelta(days=365 if billing_cycle == 'annual' else 30)
-    if end_date < start_date:
-        raise ValidationError('End date cannot be earlier than start date.')
-    return start_date, end_date
+    return 365 if billing_cycle == 'annual' else 30
 
 
-def _resolve_amount(plan, payload, *, billing_cycle):
+def _resolve_amount(plan, *, billing_cycle):
     if plan == Subscription.PLAN_FREE_TRIAL:
         return Decimal('0.00')
     if plan in PLAN_PRICES:
@@ -172,29 +146,6 @@ def _initialize_with_paystack(subscription, *, email, callback_url):
     return response
 
 
-def _initialize_with_flutterwave(subscription, *, email, customer_name, callback_url):
-    response = get_flutterwave_client().initialize_payment(
-        tx_ref=subscription.reference,
-        amount=str(subscription.amount),
-        currency=subscription.currency,
-        redirect_url=callback_url,
-        customer={
-            'email': email,
-            'name': customer_name or subscription.organization.name,
-        },
-        customizations={
-            'title': f'{subscription.organization.name} subscription',
-            'description': f'{subscription.plan.title()} plan subscription payment',
-        },
-        meta=_subscription_metadata(subscription),
-    )
-    data = response.get('data') or {}
-    subscription.payment_url = data.get('link', '')
-    subscription.provider_response = response
-    subscription.save(update_fields=['payment_url', 'provider_response', 'updated_at'])
-    return response
-
-
 def _amount_matches(subscription, reported, *, minor_units):
     try:
         value = Decimal(str(reported))
@@ -219,20 +170,6 @@ def _check_paystack(subscription):
     return response, paid
 
 
-def _check_flutterwave(subscription):
-    response = get_flutterwave_client().verify_transaction(subscription.reference)
-    data = response.get('data') or {}
-    paid = (
-        response.get('status') == 'success'
-        and data.get('status') == 'successful'
-        and data.get('tx_ref') in (None, subscription.reference)
-        and _amount_matches(subscription, data.get('amount'), minor_units=False)
-        and str(data.get('currency') or '').upper() == subscription.currency.upper()
-    )
-    return response, paid
-
-
-@transaction.atomic
 def initialize_subscription_payment(user, payload):
     profile = getattr(user, 'profile', None)
     organization = getattr(profile, 'organization', None)
@@ -243,66 +180,56 @@ def initialize_subscription_payment(user, payload):
         raise ValidationError('Personal subscriptions are not available. Use company signup to choose a plan.')
     if organization is None:
         raise ValidationError('A subscription owner is required.')
-    amount = _resolve_amount(plan, payload, billing_cycle=billing_cycle)
-    start_date, end_date = _resolve_dates(plan, payload, billing_cycle=billing_cycle)
-    email = (payload.get('email') or user.email or (organization.email if organization else '')).strip()
-    customer_name = (payload.get('customer_name') or profile.full_name or (organization.name if organization else '')).strip()
-    callback_url = (payload.get('callback_url') or '').strip()
-
-    if not email:
-        raise ValidationError('A customer email is required to initialize payment.')
     if provider != Subscription.PROVIDER_PAYSTACK:
         raise ValidationError('Only Paystack payments are supported.')
-    if plan != Subscription.PLAN_FREE_TRIAL:
-        if not callback_url:
-            raise ValidationError('Callback URL is required for Paystack payments.')
-        validate_callback_url(callback_url)
-
-    if plan != Subscription.PLAN_FREE_TRIAL:
-        pending_subscription = Subscription.objects.filter(
-            organization=organization,
-            plan=plan,
-            provider=provider,
-            status=Subscription.STATUS_PENDING,
-        ).order_by('-created_at').first()
-        if pending_subscription is not None:
-            if pending_subscription.payment_url:
-                return pending_subscription
-            pending_subscription.status = Subscription.STATUS_FAILED
-            pending_subscription.save(update_fields=['status', 'updated_at'])
-
-    subscription = Subscription.objects.create(
-        organization=organization,
-        created_by=user,
-        plan=plan,
-        provider=provider,
-        reference=_build_reference(provider),
-        amount=amount,
-        currency=payload['currency'],
-        start_date=start_date,
-        end_date=end_date,
-    )
+    days = _plan_days(plan, billing_cycle)
+    amount = _resolve_amount(plan, billing_cycle=billing_cycle)
+    start_date = today_local()
+    fields = {
+        'organization': organization, 'created_by': user, 'plan': plan, 'provider': provider,
+        'amount': amount, 'currency': CURRENCY,
+        'start_date': start_date, 'end_date': start_date + timedelta(days=days),
+    }
 
     if plan == Subscription.PLAN_FREE_TRIAL:
-        subscription.status = Subscription.STATUS_ACTIVE
-        subscription.paid_at = timezone.now()
-        subscription.provider_response = {
-            'status': True,
-            'message': 'Free trial activated.',
-            'data': {
-                'billing_cycle': 'trial',
-            },
-        }
-        subscription.save(update_fields=['status', 'paid_at', 'provider_response', 'updated_at'])
-        return subscription
+        with transaction.atomic():
+            # Lock the company row so two parallel requests can't both pass the check.
+            Organization.objects.select_for_update().filter(pk=organization.pk).first()
+            if Subscription.objects.filter(organization=organization, plan=plan).exists():
+                raise ValidationError('Your company has already used its free trial.')
+            return Subscription.objects.create(
+                **fields,
+                reference=_build_reference(provider),
+                status=Subscription.STATUS_ACTIVE,
+                paid_at=timezone.now(),
+                provider_response={'status': True, 'message': 'Free trial activated.', 'data': {'billing_cycle': 'trial'}},
+            )
 
+    email = (payload.get('email') or user.email or organization.email or '').strip()
+    callback_url = (payload.get('callback_url') or '').strip()
+    if not email:
+        raise ValidationError('A customer email is required to initialize payment.')
+    if not callback_url:
+        raise ValidationError('Callback URL is required for Paystack payments.')
+    validate_callback_url(callback_url)
+
+    # Reuse a recent unpaid checkout only when it is for the same price; an older
+    # or different one (e.g. monthly vs annual) gets a fresh checkout.
+    pending = Subscription.objects.filter(
+        organization=organization, plan=plan, provider=provider, amount=amount,
+        status=Subscription.STATUS_PENDING, created_at__gte=timezone.now() - PENDING_REUSE_WINDOW,
+    ).exclude(payment_url='').order_by('-created_at').first()
+    if pending is not None:
+        return pending
+
+    subscription = Subscription.objects.create(**fields, reference=_build_reference(provider))
+    # The gateway call runs outside any transaction so a slow Paystack never holds a DB connection.
     try:
         _initialize_with_paystack(subscription, email=email, callback_url=callback_url)
-    except (PaystackError, FlutterwaveError):
+    except PaystackError:
         subscription.status = Subscription.STATUS_FAILED
         subscription.save(update_fields=['status', 'updated_at'])
         raise
-
     return subscription
 
 
@@ -327,14 +254,15 @@ def verify_subscription_payment(user, payload):
     provider = payload.get('provider') or subscription.provider
     if provider != subscription.provider:
         raise ValidationError('Provider does not match the subscription reference.')
+    return activate_subscription(subscription)
 
+
+def activate_subscription(subscription):
+    """Ask Paystack about ``subscription`` and activate it if paid. Used by verify and the webhook."""
     if subscription.status == Subscription.STATUS_ACTIVE:
         return subscription, public_provider_response(subscription.provider_response), True
 
-    if provider == Subscription.PROVIDER_PAYSTACK:
-        response, paid = _check_paystack(subscription)
-    else:
-        response, paid = _check_flutterwave(subscription)
+    response, paid = _check_paystack(subscription)
 
     with transaction.atomic():
         subscription = Subscription.objects.select_for_update().get(pk=subscription.pk)
@@ -345,6 +273,11 @@ def verify_subscription_payment(user, payload):
         subscription.provider_response = response
         subscription.gateway_transaction_id = str(data.get('id', '') or '')
         if paid:
+            # The plan starts on the day it is paid, not the day checkout was opened.
+            if subscription.end_date:
+                length = subscription.end_date - subscription.start_date
+                subscription.start_date = today_local()
+                subscription.end_date = subscription.start_date + length
             subscription.status = Subscription.STATUS_ACTIVE
             subscription.paid_at = timezone.now()
         else:
@@ -359,6 +292,8 @@ def verify_subscription_payment(user, payload):
                     subscription.pk, subscription.reference,
                 )
                 subscription.status = Subscription.STATUS_FAILED
-        subscription.save(update_fields=['provider_response', 'gateway_transaction_id', 'status', 'paid_at', 'updated_at'])
+        subscription.save(update_fields=[
+            'provider_response', 'gateway_transaction_id', 'status', 'paid_at', 'start_date', 'end_date', 'updated_at',
+        ])
 
     return subscription, public_provider_response(response), paid

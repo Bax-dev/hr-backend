@@ -42,7 +42,7 @@ class AuditLogApiTests(TestCase):
 
     def _get(self, user, query=''):
         request = self.factory.get(f'/api/v1/audit-logs/{query}', HTTP_AUTHORIZATION='Bearer token')
-        with patch('hr_app_backend.audit_logs.views.get_user_by_token', return_value=user):
+        with patch('hr_app_backend.authentication.services.get_user_by_token', return_value=user):
             return audit_log_list_view(request)
 
     def test_list_is_tenant_scoped_and_serialized(self):

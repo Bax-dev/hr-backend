@@ -110,6 +110,38 @@ jobs:
             echo "Migration task failed (exit code $EXIT_CODE): $STOPPED_REASON"
             exit 1
           fi
+      - name: Bootstrap superadmin
+        # SUPERADMIN_EMAIL (environment variable) and SUPERADMIN_PASSWORD (environment secret)
+        # are copied into Secrets Manager; tasks read them from there, never from task overrides.
+        env:
+          SUPERADMIN_EMAIL: ${{ vars.SUPERADMIN_EMAIL }}
+          SUPERADMIN_PASSWORD: ${{ secrets.SUPERADMIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SUPERADMIN_EMAIL" ] || [ -z "$SUPERADMIN_PASSWORD" ]; then
+            echo "SUPERADMIN_EMAIL/SUPERADMIN_PASSWORD not set for $DEPLOY_ENV; skipping."
+            exit 0
+          fi
+          aws secretsmanager put-secret-value --secret-id "workiva/$DEPLOY_ENV/superadmin" \
+            --secret-string "$(jq -n --arg email "$SUPERADMIN_EMAIL" --arg password "$SUPERADMIN_PASSWORD" '{email: $email, password: $password}')" \
+            > /dev/null
+
+          NETWORK_CONFIG=$(aws ecs describe-services --cluster "workiva-$DEPLOY_ENV" --services backend \
+            --query 'services[0].networkConfiguration' --output json)
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "workiva-$DEPLOY_ENV" \
+            --task-definition "workiva-$DEPLOY_ENV-backend" \
+            --launch-type FARGATE \
+            --network-configuration "$NETWORK_CONFIG" \
+            --overrides '{"containerOverrides":[{"name":"backend","command":["python","manage.py","create_superadmin"]}]}' \
+            --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "workiva-$DEPLOY_ENV" --tasks "$TASK_ARN"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "workiva-$DEPLOY_ENV" --tasks "$TASK_ARN" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "create_superadmin failed (exit code $EXIT_CODE); see /ecs/workiva-$DEPLOY_ENV logs."
+            exit 1
+          fi
       - name: Roll ECS service
         run: aws ecs update-service --cluster "workiva-$DEPLOY_ENV" --service backend --force-new-deployment
       - name: Wait for stability

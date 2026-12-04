@@ -2,9 +2,8 @@ from django.db.models import Q
 from django.http import JsonResponse
 from django.views.decorators.http import require_GET
 
-from hr_app_backend.authentication.services import get_user_by_token
-from hr_app_backend.authentication.views.helpers import error_response, token_from_request
-from hr_app_backend.utils.errors import AppError, AuthenticationError, PermissionDeniedError, ValidationError
+from hr_app_backend.authentication.views.helpers import error_response, require_user
+from hr_app_backend.utils.errors import AppError, PermissionDeniedError, ValidationError
 from hr_app_backend.utils.pagination import paginate_queryset
 
 from .models import AuditLog
@@ -14,9 +13,7 @@ from .serializers import serialize_audit_log
 @require_GET
 def audit_log_list_view(request):
     try:
-        user = get_user_by_token(token_from_request(request))
-        if user is None:
-            raise AuthenticationError('Authentication credentials were not provided or are invalid.')
+        user = require_user(request)
         profile = getattr(user, 'profile', None)
         if profile is None or profile.account_type != profile.ACCOUNT_TYPE_COMPANY or not profile.organization_id:
             raise PermissionDeniedError('Only company administrators can view audit logs.')

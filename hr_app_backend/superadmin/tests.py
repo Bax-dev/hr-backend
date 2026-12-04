@@ -31,7 +31,7 @@ class SuperadminAccessTests(TestCase):
 
     def _get(self, view, user, path, query=''):
         request = self.factory.get(f'{path}{query}', HTTP_AUTHORIZATION='Bearer token')
-        with patch('hr_app_backend.employees.views.helpers.get_user_by_token', return_value=user):
+        with patch('hr_app_backend.authentication.services.get_user_by_token', return_value=user):
             return view(request)
 
     def test_non_superuser_gets_403(self):
@@ -68,7 +68,7 @@ class SuperadminAccessTests(TestCase):
             content_type='application/json',
             HTTP_AUTHORIZATION='Bearer token',
         )
-        with patch('hr_app_backend.employees.views.helpers.get_user_by_token', return_value=self.superuser):
+        with patch('hr_app_backend.authentication.services.get_user_by_token', return_value=self.superuser):
             response = company_status_view(request, org_id=self.organization.id)
 
         self.assertEqual(response.status_code, 200)

@@ -4,7 +4,7 @@ from django.views.decorators.http import require_http_methods
 
 from hr_app_backend.authentication.serializers import parse_json_body
 from hr_app_backend.authentication.views.helpers import error_response
-from hr_app_backend.employees.views.helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 from hr_app_backend.utils.errors import AppError
 
 from ..serializers import (

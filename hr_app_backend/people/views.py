@@ -55,7 +55,7 @@ from hr_app_backend.employees.services import (
     update_employment_history,
     update_team,
 )
-from hr_app_backend.employees.views.helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 from hr_app_backend.utils.errors import AppError
 from hr_app_backend.utils.pagination import paginated_data
 

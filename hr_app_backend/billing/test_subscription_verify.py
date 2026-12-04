@@ -111,7 +111,7 @@ class CallbackUrlTests(TestCase):
 
     @override_settings(DEBUG=False)
     @patch.dict('os.environ', {'PAYMENT_CALLBACK_ALLOWED_ORIGINS': '', 'FRONTEND_BILLING_URL': '', 'FRONTEND_LOGIN_URL': ''})
-    def test_without_allow_list_production_requires_https(self):
-        with self.assertRaises(ValidationError):
-            validate_callback_url('http://anything.example/cb')
-        self.assertTrue(validate_callback_url('https://anything.example/cb'))
+    def test_without_allow_list_production_refuses_every_callback(self):
+        for url in ('http://anything.example/cb', 'https://anything.example/cb'):
+            with self.assertRaises(ValidationError):
+                validate_callback_url(url)

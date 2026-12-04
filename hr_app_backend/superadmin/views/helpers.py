@@ -1,4 +1,4 @@
-from hr_app_backend.employees.views.helpers import require_user
+from hr_app_backend.authentication.views.helpers import require_user
 from hr_app_backend.utils.errors import PermissionDeniedError
 
 

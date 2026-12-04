@@ -3,7 +3,7 @@ import json
 from django.conf import settings
 from django.http import JsonResponse
 
-from hr_app_backend.utils.errors import AppError, error_payload
+from hr_app_backend.utils.errors import AppError, AuthenticationError, error_payload
 
 # Session token lives in an httpOnly cookie so it can't be read by JavaScript
 # (mitigates XSS-driven token theft). The Authorization header fallback below
@@ -29,6 +29,16 @@ def token_from_request(request):
     if header.startswith('Bearer '):
         return header.removeprefix('Bearer ').strip()
     return ''
+
+
+def require_user(request):
+    """The signed-in user for this request, or a 401. Every authenticated view goes through here."""
+    from ..services import get_user_by_token  # lazy: services import this module's siblings
+
+    user = get_user_by_token(token_from_request(request))
+    if user is None:
+        raise AuthenticationError('Authentication credentials were not provided or are invalid.')
+    return user
 
 
 def set_session_cookie(response, token):

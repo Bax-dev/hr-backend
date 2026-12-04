@@ -2,8 +2,13 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 data "aws_caller_identity" "current" {}
+data "aws_ec2_managed_prefix_list" "cloudfront" {
+  name = "com.amazonaws.global.cloudfront.origin-facing"
+}
+# One Resend key per environment (matches what is live).
 data "aws_secretsmanager_secret" "resend_api_key" {
-  name = "workiva/resend-api-key"
+  for_each = local.environments
+  name     = "workiva/${each.key}/resend-api-key"
 }
 data "aws_secretsmanager_secret" "paystack_secret_key" {
   name = "workiva/paystack-secret-key"
@@ -251,11 +256,13 @@ resource "aws_security_group" "alb" {
   for_each = local.environments
   name     = "${var.project}-${each.key}-alb"
   vpc_id   = aws_vpc.this[each.key].id
+  # Only CloudFront may reach the ALB: a direct request could forge X-Forwarded-For
+  # and slip past the per-IP rate limits.
   ingress {
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    from_port       = 80
+    to_port         = 80
+    protocol        = "tcp"
+    prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront.id]
   }
   egress {
     from_port   = 0
@@ -303,11 +310,19 @@ resource "random_password" "db" {
   for_each = local.environments
   length   = 32
   special  = false
+  # Imported from the live value; never regenerate it (that would rotate the DB password).
+  lifecycle {
+    ignore_changes = all
+  }
 }
 resource "random_password" "django" {
   for_each = local.environments
   length   = 50
   special  = false
+  # Imported from the live value; regenerating it would sign everyone out.
+  lifecycle {
+    ignore_changes = all
+  }
 }
 resource "aws_db_subnet_group" "this" {
   for_each   = local.environments
@@ -334,6 +349,10 @@ resource "aws_db_instance" "this" {
   skip_final_snapshot        = each.key != "prod"
   final_snapshot_identifier  = each.key == "prod" ? "${var.project}-prod-final" : null
   auto_minor_version_upgrade = true
+  # RDS applies minor upgrades itself (17 -> 17.9); do not fight it.
+  lifecycle {
+    ignore_changes = [engine_version, password]
+  }
 }
 resource "aws_elasticache_subnet_group" "this" {
   for_each   = local.environments
@@ -484,16 +503,35 @@ resource "aws_iam_role_policy_attachment" "ecs_execution" {
   role       = aws_iam_role.ecs_execution.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
+# Superadmin login for /admin and the superadmin app. The deploy workflow copies the
+# GitHub environment secrets into it; tasks read it at start. Seeded empty, which
+# create_superadmin treats as "skip", so tasks start fine before it is set.
+resource "aws_secretsmanager_secret" "superadmin" {
+  for_each = local.environments
+  name     = "${var.project}/${each.key}/superadmin"
+}
+resource "aws_secretsmanager_secret_version" "superadmin_seed" {
+  for_each      = local.environments
+  secret_id     = aws_secretsmanager_secret.superadmin[each.key].id
+  secret_string = jsonencode({ email = "", password = "" })
+  lifecycle {
+    ignore_changes = [secret_string]
+  }
+}
+
 resource "aws_iam_role_policy" "ecs_execution_secrets" {
   role = aws_iam_role.ecs_execution.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect   = "Allow"
-      Action   = ["secretsmanager:GetSecretValue"]
+      Effect = "Allow"
+      Action = ["secretsmanager:GetSecretValue"]
       Resource = [
-        data.aws_secretsmanager_secret.resend_api_key.arn,
+        data.aws_secretsmanager_secret.resend_api_key["staging"].arn,
+        data.aws_secretsmanager_secret.resend_api_key["prod"].arn,
         data.aws_secretsmanager_secret.paystack_secret_key.arn,
+        aws_secretsmanager_secret.superadmin["staging"].arn,
+        aws_secretsmanager_secret.superadmin["prod"].arn,
       ]
     }]
   })
@@ -586,7 +624,9 @@ resource "aws_lb_listener" "http" {
 }
 
 resource "aws_ecs_task_definition" "backend" {
-  for_each                 = local.environments
+  for_each = local.environments
+  # New tasks read these secrets at start: they must exist and be readable first.
+  depends_on               = [aws_secretsmanager_secret_version.superadmin_seed, aws_iam_role_policy.ecs_execution_secrets]
   family                   = "${var.project}-${each.key}-backend"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
@@ -611,6 +651,15 @@ resource "aws_ecs_task_definition" "backend" {
         ))
         }, {
         name = "DJANGO_DEBUG", value = "false"
+        }, {
+        # Where Paystack may send the payer back to; anything else is refused.
+        name = "PAYMENT_CALLBACK_ALLOWED_ORIGINS", value = join(",", concat(
+          ["https://${aws_cloudfront_distribution.frontend[each.key].domain_name}"],
+          each.key == "prod" ? ["https://${var.domain_name}", "https://www.${var.domain_name}"] : ["https://staging.${var.domain_name}"]
+        ))
+        }, {
+        # Attendance "late", "today", leave and billing dates are local to Nigeria.
+        name = "DJANGO_TIME_ZONE", value = "Africa/Lagos"
         }, {
         name = "DJANGO_SECURE_SSL_REDIRECT", value = "false"
       },
@@ -651,10 +700,16 @@ resource "aws_ecs_task_definition" "backend" {
     ],
     secrets = [{
       name      = "RESEND_API_KEY"
-      valueFrom = data.aws_secretsmanager_secret.resend_api_key.arn
+      valueFrom = data.aws_secretsmanager_secret.resend_api_key[each.key].arn
       }, {
       name      = "PAYSTACK_SECRET_KEY"
       valueFrom = data.aws_secretsmanager_secret.paystack_secret_key.arn
+      }, {
+      name      = "SUPERADMIN_EMAIL"
+      valueFrom = "${aws_secretsmanager_secret.superadmin[each.key].arn}:email::"
+      }, {
+      name      = "SUPERADMIN_PASSWORD"
+      valueFrom = "${aws_secretsmanager_secret.superadmin[each.key].arn}:password::"
     }],
     logConfiguration = {
       logDriver = "awslogs", options = {
@@ -741,6 +796,35 @@ resource "aws_scheduler_schedule" "jobs" {
   }
 }
 
+resource "aws_scheduler_schedule" "daily_jobs" {
+  for_each                     = local.environments
+  name                         = "${var.project}-${each.key}-daily-jobs"
+  schedule_expression          = "cron(0 8 * * ? *)"
+  schedule_expression_timezone = "Africa/Lagos"
+  flexible_time_window {
+    mode = "OFF"
+  }
+  target {
+    arn      = aws_ecs_cluster.this[each.key].arn
+    role_arn = aws_iam_role.scheduler.arn
+    ecs_parameters {
+      task_definition_arn = aws_ecs_task_definition.backend[each.key].arn
+      launch_type         = "FARGATE"
+      task_count          = 1
+      network_configuration {
+        subnets          = [for i in range(2) : aws_subnet.private["${each.key}-${i}"].id]
+        security_groups  = [aws_security_group.ecs[each.key].id]
+        assign_public_ip = false
+      }
+    }
+    input = jsonencode({
+      containerOverrides = [{
+        name = "backend", command = ["python", "manage.py", "send_expiry_reminders"]
+      }]
+    })
+  }
+}
+
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
@@ -776,6 +860,10 @@ resource "aws_iam_role_policy" "github" {
       },
       {
         Effect = "Allow", Action = ["iam:PassRole"], Resource = [aws_iam_role.ecs_execution.arn, aws_iam_role.ecs_task.arn]
+      },
+      {
+        # The deploy workflow copies the GitHub superadmin secrets here.
+        Effect = "Allow", Action = ["secretsmanager:PutSecretValue"], Resource = [for s in aws_secretsmanager_secret.superadmin : s.arn]
       },
       {
         Effect = "Allow", Action = ["s3:ListBucket", "s3:PutObject", "s3:DeleteObject", "s3:GetObject"], Resource = concat([for b in aws_s3_bucket.frontend : b.arn], [for b in aws_s3_bucket.frontend : "${b.arn}/*"])

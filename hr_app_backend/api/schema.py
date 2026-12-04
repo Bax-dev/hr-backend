@@ -5,6 +5,8 @@ from pathlib import Path
 
 from django.urls import URLPattern, URLResolver, get_resolver
 
+from hr_app_backend.platform.models import PlatformRecord
+
 OPENAPI_VERSION = "3.0.3"
 
 METHOD_SUMMARIES = {
@@ -26,6 +28,8 @@ PUBLIC_PATHS = {
     "/api/v1/auth/employee-invite/accept/",
     "/api/v1/billing/signup/initialize/",
     "/api/v1/billing/signup/verify/",
+    "/api/v1/billing/paystack/webhook/",
+    "/api/v1/auth/mfa/verify/",
     "/api/v1/files/{file_pk}/public/",
     "/api/public/jobs/{job_id}/",
 }
@@ -35,6 +39,20 @@ PUBLIC_PATHS = {
 # generated client output. Paths not listed here are intentionally omitted from
 # Swagger because the current app does not call them.
 USED_OPERATIONS = {
+    "/api/v1/auth/mfa/": {"get"},
+    "/api/v1/auth/mfa/setup/": {"post"},
+    "/api/v1/auth/mfa/enable/": {"post"},
+    "/api/v1/auth/mfa/disable/": {"post"},
+    "/api/v1/auth/mfa/verify/": {"post"},
+    "/api/v1/auth/mfa/recovery-codes/": {"post"},
+    "/api/v1/auth/sessions/": {"get"},
+    "/api/v1/auth/sessions/{session_id}/": {"delete"},
+    "/api/v1/auth/sessions/revoke-others/": {"post"},
+    "/api/v1/auth/login-history/": {"get"},
+    "/api/v1/attendance/remote/": {"post"},
+    "/api/v1/attendance/remote-workers/": {"get", "patch"},
+    "/api/v1/employees/{employee_pk}/hr-admin/": {"post"},
+    "/api/v1/billing/paystack/webhook/": {"post"},
     "/api/v1/audit-logs/": {"get"},
     "/api/announcements": {"get", "post"},
     "/api/celebrations": {"get"},
@@ -138,6 +156,10 @@ USED_OPERATIONS = {
     "/api/v1/uploads/presign/": {"post"},
     "/api/v1/uploads/files/{key}/": {"get"},
 }
+
+for _slug, _label in PlatformRecord.HCM_MODULES:
+    USED_OPERATIONS[f"/api/v1/{_slug}/"] = {"get", "post"}
+    USED_OPERATIONS[f"/api/v1/{_slug}/{{record_pk}}/"] = {"get", "patch", "delete"}
 
 CONVERTER_SCHEMAS = {
     "int": {"type": "integer"},

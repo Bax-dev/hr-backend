@@ -19,7 +19,9 @@ from .billing import PLAN_PRICES, _build_reference, _minor_units, validate_callb
 User = get_user_model()
 
 PENDING_SIGNUP_NAMESPACE = 'billing:pending-signup'
-PENDING_SIGNUP_EXPIRY_SECONDS = 60 * 60
+SIGNUP_IN_PROGRESS = 'SIGNUP_IN_PROGRESS'
+# A day, so a slow bank transfer or a late webhook still finds the signup details.
+PENDING_SIGNUP_EXPIRY_SECONDS = 24 * 60 * 60
 
 
 def _pending_key(reference):
@@ -104,14 +106,21 @@ def initialize_paid_signup_checkout(payload):
     }
 
 
-@transaction.atomic
-def verify_paid_signup_checkout(reference, request=None):
+def complete_paid_signup(reference):
+    """Create the company and its active subscription once Paystack confirms payment.
+
+    Called by the browser after checkout and by the Paystack webhook, so a customer who
+    pays and closes the tab still gets their account. Returns ``(subscription, user, response)``.
+    """
     redis_client = get_redis_client()
     raw_pending = redis_client.get(_pending_key(reference))
     if not raw_pending:
         raise ValidationError('This signup checkout has expired or was already completed.')
     pending = json.loads(raw_pending)
+    if pending.get('account_type', 'company') != 'company':
+        raise ValidationError('This signup checkout is no longer valid.')
 
+    # Network call: outside any transaction.
     response = get_paystack_client().verify_transaction(reference)
     data = response.get('data') or {}
     paid = bool(response.get('status')) and data.get('status') == 'success'
@@ -120,28 +129,46 @@ def verify_paid_signup_checkout(reference, request=None):
     if not paid or paid_amount != expected_amount or data.get('currency') != pending['currency']:
         raise ValidationError('Paystack has not confirmed the expected payment.')
 
-    signup = pending['signup']
-    if pending.get('account_type', 'company') != 'company':
-        raise ValidationError('This signup checkout is no longer valid.')
-    # Entries created before hashing was introduced still carry 'password' and are validated as before.
-    password_hash = signup.pop('password_hash', None)
-    user = register_company(signup, password_hash=password_hash)
-    start_date = today_local()
-    end_date = start_date + timedelta(days=365 if pending['billing_cycle'] == 'annual' else 30)
-    subscription = Subscription.objects.create(
-        organization=user.profile.organization,
-        created_by=user,
-        plan=pending['plan'],
-        provider=Subscription.PROVIDER_PAYSTACK,
-        status=Subscription.STATUS_ACTIVE,
-        reference=reference,
-        amount=expected_amount,
-        currency=pending['currency'],
-        start_date=start_date,
-        end_date=end_date,
-        gateway_transaction_id=str(data.get('id', '')),
-        paid_at=timezone.now(),
-        provider_response=response,
-    )
+    # The webhook and the browser can arrive together: only one may create the account.
+    claim_key = f'{_pending_key(reference)}:claim'
+    if not redis_client.set(claim_key, '1', nx=True, ex=300):
+        raise ConflictError('This signup is already being completed. Sign in in a moment.', code=SIGNUP_IN_PROGRESS)
+    try:
+        with transaction.atomic():
+            signup = pending['signup']
+            user = register_company(signup, password_hash=signup.pop('password_hash', None))
+            start_date = today_local()
+            subscription = Subscription.objects.create(
+                organization=user.profile.organization,
+                created_by=user,
+                plan=pending['plan'],
+                provider=Subscription.PROVIDER_PAYSTACK,
+                status=Subscription.STATUS_ACTIVE,
+                reference=reference,
+                amount=expected_amount,
+                currency=pending['currency'],
+                start_date=start_date,
+                end_date=start_date + timedelta(days=365 if pending['billing_cycle'] == 'annual' else 30),
+                gateway_transaction_id=str(data.get('id', '')),
+                paid_at=timezone.now(),
+                provider_response=response,
+            )
+    except Exception:
+        redis_client.delete(claim_key)
+        raise
     redis_client.delete(_pending_key(reference))
+    return subscription, user, response
+
+
+def verify_paid_signup_checkout(reference, request=None):
+    """Returns ``(subscription, session_or_None, response)``.
+
+    ``None`` means the Paystack webhook already created the account: the payment is
+    confirmed and the customer signs in with their password (the reference alone
+    never hands out a session twice).
+    """
+    done = Subscription.objects.filter(reference=reference, status=Subscription.STATUS_ACTIVE).first()
+    if done is not None:
+        return done, None, done.provider_response
+    subscription, user, response = complete_paid_signup(reference)
     return subscription, complete_sign_in(user, request), response
